@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/wal-g/wal-g/internal/compression/lz4"
 	"github.com/wal-g/wal-g/pkg/storages/fs"
+	"github.com/wal-g/wal-g/pkg/storages/memory"
 	"github.com/wal-g/wal-g/pkg/storages/storage"
 )
 
@@ -83,7 +85,7 @@ func ilkBildirim(t *testing.T, son uint64, dalSonu bool) {
 	conn, err := pgconn.ConnectConfig(ctx, cfg)
 	require.NoError(t, err)
 	seg := NewWalSegment(1, 128, 64)
-	a := &verifiedArchive{magic: 0xD118, root: fs.NewFolder(t.TempDir(), ""), file: t.TempDir() + "/anchor", raw: []byte("test")}
+	a := &verifiedArchive{magic: 0xD118, root: memory.NewFolder("", memory.NewKVS()), file: t.TempDir() + "/anchor", raw: []byte("test")}
 	require.NoError(t, os.WriteFile(a.file, a.raw, 0600))
 	require.NoError(t, a.root.PutObject(ctx, anchorKey, bytes.NewReader(a.raw)))
 	a.flush = pglogrepl.LSN(son)
@@ -118,6 +120,9 @@ func testSource() pglogrepl.IdentifySystemResult {
 
 func testArchive(t *testing.T) *verifiedArchive {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Yerel arşiv deneyi dosya ve dizin eşitlemesi gerektirir")
+	}
 	a := &verifiedArchive{magic: 0xD118, root: fs.NewFolder(t.TempDir(), ""), compressor: lz4.Compressor{}, file: t.TempDir() + "/anchor"}
 	base := testManifest(`{"Timeline":1,"Start-LSN":"0/FF000028","End-LSN":"1/1000"}`)
 	a.anchor = receiveAnchor{SystemID: fmt.Sprint(testSystem), Timeline: 1, Epoch: 4, Slot: "slot", SegmentSize: WalSegmentSize, Start: "1/0", BaseKey: "backup_manifest", BaseSHA: digest(base)}
@@ -366,4 +371,12 @@ func TestDogrulanmisYerelDosyaEsitlemeHatasi(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 	require.Error(t, syncLocalRead(f))
+	opened, err := os.Open(f.Name())
+	require.NoError(t, err)
+	defer opened.Close()
+	if runtime.GOOS == "windows" {
+		require.ErrorContains(t, syncLocalRead(opened), "unsupported on Windows")
+		return
+	}
+	require.NoError(t, syncLocalRead(opened))
 }

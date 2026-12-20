@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -177,14 +178,17 @@ func (a *verifiedArchive) checkAnchor(ctx context.Context) error {
 // Koşullu yerel oluşturma, dosyayı Sync tamamlanmadan görünür kılar.
 // Önceki yazıcı bu aralıkta durmuşsa tam bir GET tek başına yetmez.
 func syncLocalRead(r io.ReadCloser) error {
+	var closer io.Closer = r
 	if wrapped, ok := r.(ioextensions.ReadCascadeCloser); ok {
-		if inner, ok := wrapped.Closer.(io.ReadCloser); ok {
-			r = inner
-		}
+		closer = wrapped.Closer
 	}
-	file, ok := r.(*os.File)
+	file, ok := closer.(*os.File)
 	if !ok {
 		return nil
+	}
+	// Windows salt okunur dosyayı ve üst dizini bu yolla eşitleyemez.
+	if runtime.GOOS == "windows" {
+		return errors.New("verified receive requires local file and directory sync, unsupported on Windows")
 	}
 	if err := file.Sync(); err != nil {
 		return err

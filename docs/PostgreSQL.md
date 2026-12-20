@@ -578,7 +578,8 @@ Do not use this receiver for `remote_apply`.
 
 Use a dedicated, strongly consistent archive prefix with atomic create
 (`If-None-Match: *` for S3), a single externally fenced writer and immutable
-retention of all dependencies. A local filesystem is useful for tests but
+retention of all dependencies. Local storage requires file and directory
+sync and is unsupported on Windows in verified mode. A local test directory
 does not provide a separate failure domain. Do not share this prefix with
 other uploaders, cleanup or failover destinations. Keep compression, encryption
 and key access stable. Reading back encrypted WAL requires decryption access.
