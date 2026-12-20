@@ -614,8 +614,8 @@ It does not run `pg_verifybackup` or verify the files in the base backup.
 Use the segment containing the exclusive End-LSN (round **down**, including
 an exact boundary) for `start_lsn`, in canonical hexadecimal. The source must
 retain WAL from this point or from the verified restart boundary. Use a
-pre-reserved physical slot matching `WALG_SLOTNAME` with a valid restart LSN.
-Use little-endian 64-bit PostgreSQL with matching `WALG_PG_WAL_SIZE` (1–64 MiB).
+pre-reserved lowercase physical slot matching `WALG_SLOTNAME` with a valid restart LSN.
+Use little-endian 64-bit PostgreSQL with 8 KiB WAL blocks and matching `WALG_PG_WAL_SIZE` (1–64 MiB).
 
 At startup the receiver checks every complete segment from the anchor to the
 segment containing the slot restart LSN. It reads one WAL object and one

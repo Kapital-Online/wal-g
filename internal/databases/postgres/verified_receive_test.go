@@ -83,7 +83,7 @@ func ilkBildirim(t *testing.T, son uint64, dalSonu bool) {
 	conn, err := pgconn.ConnectConfig(ctx, cfg)
 	require.NoError(t, err)
 	seg := NewWalSegment(1, 128, 64)
-	a := &verifiedArchive{root: fs.NewFolder(t.TempDir(), ""), file: t.TempDir() + "/anchor", raw: []byte("test")}
+	a := &verifiedArchive{magic: 0xD118, root: fs.NewFolder(t.TempDir(), ""), file: t.TempDir() + "/anchor", raw: []byte("test")}
 	require.NoError(t, os.WriteFile(a.file, a.raw, 0600))
 	require.NoError(t, a.root.PutObject(ctx, anchorKey, bytes.NewReader(a.raw)))
 	a.flush = pglogrepl.LSN(son)
@@ -118,7 +118,7 @@ func testSource() pglogrepl.IdentifySystemResult {
 
 func testArchive(t *testing.T) *verifiedArchive {
 	t.Helper()
-	a := &verifiedArchive{root: fs.NewFolder(t.TempDir(), ""), compressor: lz4.Compressor{}, file: t.TempDir() + "/anchor"}
+	a := &verifiedArchive{magic: 0xD118, root: fs.NewFolder(t.TempDir(), ""), compressor: lz4.Compressor{}, file: t.TempDir() + "/anchor"}
 	base := testManifest(`{"Timeline":1,"Start-LSN":"0/FF000028","End-LSN":"1/1000"}`)
 	a.anchor = receiveAnchor{SystemID: fmt.Sprint(testSystem), Timeline: 1, Epoch: 4, Slot: "slot", SegmentSize: WalSegmentSize, Start: "1/0", BaseKey: "backup_manifest", BaseSHA: digest(base)}
 	a.raw = mustJSON(t, a.anchor)
@@ -146,6 +146,7 @@ func testSegment(a *verifiedArchive) *WalSegment {
 	b.PutUint64(s.data[8:], uint64(a.next))
 	b.PutUint64(s.data[24:], testSystem)
 	b.PutUint32(s.data[32:], uint32(WalSegmentSize))
+	b.PutUint32(s.data[36:], 8192)
 	return s
 }
 
@@ -183,7 +184,7 @@ func TestDogrulanmisBaslangicVeYenidenBaglanma(t *testing.T) {
 }
 
 func TestDogrulanmisKaynakVeManifest(t *testing.T) {
-	for _, ad := range []string{"kimlik", "zaman çizgisi", "sıfır nesil", "boyut", "yanlış başlangıç", "uzak yetki", "yerel yetki", "manifest özeti", "iç sağlama", "çoklu dal"} {
+	for _, ad := range []string{"kimlik", "zaman çizgisi", "sıfır nesil", "boyut", "yanlış başlangıç", "uzak yetki", "yerel yetki", "manifest özeti", "iç sağlama", "çoklu dal", "başlangıç soneki", "bitiş soneki", "bitiş taşması"} {
 		t.Run(ad, func(t *testing.T) {
 			a := testArchive(t)
 			ctx := t.Context()
@@ -205,10 +206,18 @@ func TestDogrulanmisKaynakVeManifest(t *testing.T) {
 				require.NoError(t, os.WriteFile(a.file, []byte("changed"), 0600))
 			case "manifest özeti":
 				a.anchor.BaseSHA = ""
-			case "iç sağlama", "çoklu dal":
+			case "iç sağlama", "çoklu dal", "başlangıç soneki", "bitiş soneki", "bitiş taşması":
 				r := `{"Timeline":1,"Start-LSN":"0/FF000028","End-LSN":"1/1000"}`
 				if ad == "çoklu dal" {
 					r += "," + r
+				}
+				switch ad {
+				case "başlangıç soneki":
+					r = strings.Replace(r, "0/FF000028", "0/FF000028xyz", 1)
+				case "bitiş soneki":
+					r = strings.Replace(r, "1/1000", "1/1000xyz", 1)
+				case "bitiş taşması":
+					r = strings.Replace(r, "1/1000", "0/100001000", 1)
 				}
 				bad := testManifest(r)
 				if ad == "iç sağlama" {
@@ -242,6 +251,9 @@ func TestDogrulanmisYazimKesintileri(t *testing.T) {
 			blocked, release := make(chan struct{}), make(chan struct{})
 			a.root = testWrite{root, func(c context.Context, key string, data []byte) error {
 				receipt := strings.HasSuffix(key, ".json")
+				if storage.MetadataStorageClassRequested(c) != receipt {
+					t.Error("depolama sınıfı yanlış")
+				}
 				if (ad == "veri" && !receipt) || (ad == "makbuz" && receipt) {
 					return io.ErrUnexpectedEOF
 				}
@@ -316,4 +328,42 @@ func TestDogrulanmisIptalVeYetkiKaybi(t *testing.T) {
 	require.ErrorIs(t, a.feedback(ctx, nil), context.Canceled)
 	require.NoError(t, os.WriteFile(a.file, []byte("changed"), 0600))
 	require.ErrorContains(t, a.feedback(t.Context(), nil), "anchor changed")
+}
+
+func TestDogrulanmisSlotAdi(t *testing.T) {
+	for _, ad := range []string{"WalG", "", "a b", strings.Repeat("a", 64)} {
+		require.False(t, receiveAnchor{Slot: ad}.matchesSlot(ad))
+	}
+	require.False(t, receiveAnchor{Slot: "walg"}.matchesSlot("other"))
+	require.True(t, receiveAnchor{Slot: "walg_1"}.matchesSlot("walg_1"))
+}
+
+func TestDogrulanmisUzunSayfaBasligi(t *testing.T) {
+	ctx := t.Context()
+	a := testArchive(t)
+	require.NoError(t, a.resume(ctx, testSource(), testStart))
+	seg := testSegment(a)
+	for _, tc := range []struct {
+		magic uint16
+		block uint32
+	}{{0xffff, 8192}, {0xD116, 8192}, {0xD118, 0}, {0xD118, 4096}} {
+		binary.LittleEndian.PutUint16(seg.data, tc.magic)
+		binary.LittleEndian.PutUint32(seg.data[36:], tc.block)
+		require.Error(t, a.publish(ctx, seg))
+		require.Zero(t, a.flush)
+		exists, err := a.root.Exists(ctx, "wal-verify/"+seg.Name()+".json")
+		require.NoError(t, err)
+		require.False(t, exists)
+	}
+	a.magic = 0xD116
+	binary.LittleEndian.PutUint16(seg.data, 0xD116)
+	binary.LittleEndian.PutUint32(seg.data[36:], 8192)
+	require.NoError(t, a.publish(ctx, seg))
+}
+
+func TestDogrulanmisYerelDosyaEsitlemeHatasi(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "wal")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	require.Error(t, syncLocalRead(f))
 }
