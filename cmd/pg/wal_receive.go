@@ -19,6 +19,13 @@ var walReceiveCmd = &cobra.Command{
 		baseUploader, err := internal.ConfigureUploader(cmd.Context())
 		tracelog.ErrorLogger.FatalOnError(err)
 
+		if cmd.Flags().Changed("verified-anchor") {
+			anchor, err := cmd.Flags().GetString("verified-anchor")
+			tracelog.ErrorLogger.FatalOnError(err)
+			tracelog.ErrorLogger.FatalOnError(postgres.ReceiveVerified(cmd.Context(), baseUploader, anchor))
+			return
+		}
+
 		uploader, err := postgres.ConfigureWalUploader(baseUploader)
 		tracelog.ErrorLogger.FatalOnError(err)
 
@@ -34,5 +41,6 @@ var walReceiveCmd = &cobra.Command{
 }
 
 func init() {
+	walReceiveCmd.Flags().String("verified-anchor", "", "Verify remote WAL and receipts before feedback using a trusted anchor file")
 	Cmd.AddCommand(walReceiveCmd)
 }

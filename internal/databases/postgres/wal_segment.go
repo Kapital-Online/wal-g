@@ -108,10 +108,15 @@ func (seg *WalSegment) processMessage(message pgproto3.BackendMessage) (ProcessM
 	var messageOffset pglogrepl.LSN
 	switch msg := message.(type) {
 	case *pgproto3.CopyData:
+		if len(msg.Data) == 0 {
+			return ProcessMessageUnknown, errors.New("empty replication message")
+		}
 		switch msg.Data[0] {
 		case pglogrepl.PrimaryKeepaliveMessageByteID:
 			pkm, err := pglogrepl.ParsePrimaryKeepaliveMessage(msg.Data[1:])
-			tracelog.ErrorLogger.FatalOnError(err)
+			if err != nil {
+				return ProcessMessageUnknown, err
+			}
 			tracelog.DebugLogger.Println("Primary Keepalive Message =>",
 				"ServerWALEnd:", pkm.ServerWALEnd, "ServerTime:", pkm.ServerTime,
 				"ReplyRequested:", pkm.ReplyRequested)
@@ -121,7 +126,9 @@ func (seg *WalSegment) processMessage(message pgproto3.BackendMessage) (ProcessM
 			}
 		case pglogrepl.XLogDataByteID:
 			xld, err := pglogrepl.ParseXLogData(msg.Data[1:])
-			tracelog.ErrorLogger.FatalOnError(err)
+			if err != nil {
+				return ProcessMessageUnknown, err
+			}
 			if xld.WALStart > seg.endLSN {
 				// This message started after this segment ended
 				return ProcessMessageMismatch, segmentError{
@@ -163,15 +170,28 @@ func (seg *WalSegment) Stream(ctx context.Context, conn *pgconn.PgConn, standbyM
 	// Inspired by https://github.com/jackc/pglogrepl/blob/master/example/pglogrepl_demo/main.go
 	// And https://www.postgresql.org/docs/12/protocol-replication.html
 
+	return seg.stream(ctx, conn, standbyMessageTimeout, nil)
+}
+
+func (seg *WalSegment) stream(ctx context.Context, conn *pgconn.PgConn, standbyMessageTimeout time.Duration, verified *verifiedArchive) (ProcessMessageResult, error) {
 	var err error
 	var msg pgproto3.BackendMessage
 	nextStandbyMessageDeadline := time.Now()
 	for {
-		if time.Now().After(nextStandbyMessageDeadline) {
-			err = pglogrepl.SendStandbyStatusUpdate(ctx,
-				conn,
-				pglogrepl.StandbyStatusUpdate{WALWritePosition: seg.StartLSN})
-			tracelog.ErrorLogger.FatalOnError(err)
+		if err := ctx.Err(); err != nil {
+			return ProcessMessageUnknown, err
+		}
+		if !time.Now().Before(nextStandbyMessageDeadline) {
+			if verified != nil {
+				err = verified.feedback(ctx, conn)
+			} else {
+				err = pglogrepl.SendStandbyStatusUpdate(ctx,
+					conn,
+					pglogrepl.StandbyStatusUpdate{WALWritePosition: seg.StartLSN})
+			}
+			if err != nil {
+				return ProcessMessageUnknown, err
+			}
 			tracelog.DebugLogger.Println("Sent Standby status message")
 			nextStandbyMessageDeadline = time.Now().Add(standbyMessageTimeout)
 		}
@@ -182,7 +202,9 @@ func (seg *WalSegment) Stream(ctx context.Context, conn *pgconn.PgConn, standbyM
 		if pgconn.Timeout(err) {
 			continue
 		}
-		tracelog.ErrorLogger.FatalOnError(err)
+		if err != nil {
+			return ProcessMessageUnknown, err
+		}
 
 		result, err := seg.processMessage(msg)
 		switch result {
@@ -193,8 +215,13 @@ func (seg *WalSegment) Stream(ctx context.Context, conn *pgconn.PgConn, standbyM
 		case ProcessMessageUnknown:
 			return result, err
 		case ProcessMessageCopyDone:
+			if verified != nil {
+				return result, errors.New("verified receive stopped at end of timeline")
+			}
 			cdr, err := pglogrepl.SendStandbyCopyDone(ctx, conn)
-			tracelog.ErrorLogger.FatalOnError(err)
+			if err != nil {
+				return ProcessMessageUnknown, err
+			}
 			tracelog.DebugLogger.Printf("CopyDoneResult => %v", cdr)
 			return result, nil
 		case ProcessMessageReplyRequested:

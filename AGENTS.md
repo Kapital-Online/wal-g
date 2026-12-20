@@ -127,6 +127,11 @@ Removing a sentinel also does not protect a restore that has already read it.
 
 ## WAL pipelines
 
+- For opt-in verified receive, a slot locates WAL but cannot certify remote
+  durability. Keep initial and keepalive feedback on the same verified prefix.
+  pglogrepl substitutes write for a zero apply position. Test the encoded
+  wire message in `verified_receive_test.go` rather than only the input struct.
+
 - The daemon can reuse parsed public keys across WAL uploads. Read the
   configured OpenPGP key file for each upload so replacement is observed, and
   propagate read or parse errors. Each object still gets a new encryption

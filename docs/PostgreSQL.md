@@ -568,6 +568,78 @@ wal-g wal-receive
 ```
 
 
+#### Verified feedback (experimental, opt in)
+
+`wal-g wal-receive --verified-anchor /path/to/anchor.json` reports only
+complete segments that were conditionally created and read back with a matching
+receipt. The default command retains its existing behaviour and must not be
+used as proof of synchronous remote durability. Neither mode replays WAL.
+Do not use this receiver for `remote_apply`.
+
+Use a dedicated, strongly consistent archive prefix with atomic create
+(`If-None-Match: *` for S3), a single externally fenced writer and immutable
+retention of all dependencies. A local filesystem is useful for tests but
+does not provide a separate failure domain. Do not share this prefix with
+other uploaders, cleanup or failover destinations. Keep compression, encryption
+and key access stable. Reading back encrypted WAL requires decryption access.
+Use `WALG_UPLOAD_WAL_METADATA=NOMETADATA`. The verified receipts below are
+mandatory and independent of optional timestamp metadata.
+
+An external authority must validate the complete physical backup, required WAL
+and a test restore, fence old writers and issue a fresh positive epoch before
+starting the receiver. Protect its local file and publish **identical bytes**
+as `wal-verify/anchor.json` under the storage root. The receiver reads both
+before each status update. Neither copy alone proves freshness or fencing.
+Restoring both copies together can defeat this check. Revoke an old receiver's
+access and end its replication session before changing ownership. Use a fresh
+prefix and backup for a new epoch or timeline.
+
+```json
+{
+  "system_id": "18000000000000000001",
+  "timeline": 1,
+  "epoch": 1,
+  "slot": "walg",
+  "segment_size": 16777216,
+  "start_lsn": "1/0",
+  "base_key": "backup_manifest",
+  "base_sha256": "<64 lowercase hex digits>"
+}
+```
+
+Use a PostgreSQL 17 or 18 version 2 backup manifest (at most 64 MiB) with
+one WAL range. Store the manifest as its original JSON bytes and pin their
+SHA-256. The receiver checks the internal checksum and system identifier.
+It does not run `pg_verifybackup` or verify the files in the base backup.
+Use the segment containing the exclusive End-LSN (round **down**, including
+an exact boundary) for `start_lsn`, in canonical hexadecimal. The source must
+retain WAL from this point or from the verified restart boundary. Use a
+pre-reserved physical slot matching `WALG_SLOTNAME` with a valid restart LSN.
+Use little-endian 64-bit PostgreSQL with matching `WALG_PG_WAL_SIZE` (1–64 MiB).
+
+At startup the receiver checks every complete segment from the anchor to the
+segment containing the slot restart LSN. It reads one WAL object and one
+receipt per segment, without listing storage. A long history increases
+restart time. A missing slot, gap, incompatible timeline, partial ending,
+conflict or ambiguous write stops the receiver. Do not recreate an advanced
+slot to bypass a missing segment. Resolve missing evidence before restarting.
+
+Segments retain the standard `wal_005/` name and encoding. Each
+`wal-verify/<24-hex-WAL-name>.json` stores version 1, `previous_sha256`
+(the anchor digest for the first segment, then the preceding receipt digest),
+`wal_key`, `wal_sha256` (decoded), `stored_sha256` and `end_lsn`. Receipts
+are JSON and contain no WAL payload. A duplicate object must pass the same
+read-back checks. These files do not change the restore format.
+
+An empty verified prefix reports zero. After verification write and flush
+report the end of the contiguous prefix, and apply stays zero. No progress is
+reported for open segments. Synchronous commits may wait for a segment switch
+and storage round trips. Account for sender timeouts, WAL retention and the
+cost of forced switches. A cancelled wait, a change to the synchronous target
+or a weaker per-transaction setting can release a client without this proof.
+Verify the transaction end, active source and durable position independently
+before external side effects.
+
 ### ``wal-send``
 
 The counterpart of ``wal-receive``: serve the WAL stored in the archive to connecting
